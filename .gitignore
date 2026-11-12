@@ -72,3 +72,8 @@ htmlcov/
 
 # Playwright 浏览器验证产生的临时快照与日志
 .playwright-cli/
+
+# new3.py runtime artifacts
+model_home/
+.mineru3.pid
+.mineru.pid
