@@ -989,7 +989,14 @@ async def file_parse(
         results = await run_parse_jobs(request_options)
     except HTTPException:
         raise
-    except Exception as exc:  # mirror new2.py: task failure -> 409
+    except Exception as exc:
+        from mineru.errors import InvalidRequestError
+
+        if isinstance(exc, InvalidRequestError):  # 4.2.x input-boundary errors: encrypted/corrupted/unsupported file
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "message": "Task execution failed", "error": str(exc)},
+            )
         logger.exception("parse failed")
         return JSONResponse(
             status_code=409,
@@ -1091,7 +1098,24 @@ async def file_parse_legacy(
         results = await run_parse_jobs(request_options)
     except HTTPException:
         raise
-    except Exception as exc:  # mirror new2.py: task failure -> 409
+    except Exception as exc:
+        from mineru.errors import InvalidRequestError
+
+        if isinstance(exc, InvalidRequestError):  # 4.2.x input-boundary errors: encrypted/corrupted/unsupported file
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "task_id": task_id,
+                    "status": "failed",
+                    "backend": f"mineru4-{request_options.tier}",
+                    "file_names": [],
+                    "created_at": created_at,
+                    "started_at": created_at,
+                    "completed_at": time.time(),
+                    "error": str(exc),
+                    "message": "Task execution failed",
+                },
+            )
         logger.exception("file_parse failed")
         return JSONResponse(
             status_code=409,
