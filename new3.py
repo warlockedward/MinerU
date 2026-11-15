@@ -328,9 +328,13 @@ class ParseRequest:
     #   asset_base_url - prefix for images/... refs in markdown/content_list/
     #                  html/structured_content; empty = relative refs as-is.
     #   pdf_layout   - fmt=pdf only: auto | original | reflow (community default auto).
+    #   include_source_map - fmt=html only: tag each rendered element with
+    #                  data-docvortex-sources so output traces back to the
+    #                  MiddleJson block it came from (MinerU 4.2.x).
     render_mode: str = ""
     asset_base_url: str = ""
     pdf_layout: str = ""
+    include_source_map: bool = False
 
 
 @dataclass
@@ -706,7 +710,11 @@ async def parse_one(file_bytes: bytes, name: str, suffix: str, req: ParseRequest
             layout = PdfLayout[req.pdf_layout.upper()] if req.pdf_layout else PdfLayout.AUTO
             options = PdfRenderOptions(asset_resolver=asset_resolver, layout=layout)
         elif req.fmt == "html":
-            options = HtmlRenderOptions(mode=md_mode, asset_base_url=req.asset_base_url)
+            options = HtmlRenderOptions(
+                mode=md_mode,
+                asset_base_url=req.asset_base_url,
+                include_source_map=req.include_source_map,
+            )
         # The per-format options types are disjoint overloads of render(); the
         # dynamic fmt decision is validated above, so erase the literal types.
         fmt_enum: Any = RenderFormat[fmt_upper]
@@ -864,6 +872,7 @@ async def parse_request_form(
     render_mode: Annotated[str, Form(description="Markdown/HTML render mode: default (merged view) or full (per-page view). FastGPT path keeps default.")] = "",
     asset_base_url: Annotated[str, Form(description="Prefix for images/... refs in markdown/html/content_list outputs; empty = relative refs.")] = "",
     pdf_layout: Annotated[str, Form(description="format=pdf only: auto | original | reflow")] = "",
+    include_source_map: Annotated[bool, Form(description="format=html only: tag elements with data-docvortex-sources so output traces back to MiddleJson blocks")] = False,
 ) -> ParseRequest:
     actual_files: list[UploadFile] = []
     if files:
@@ -904,6 +913,7 @@ async def parse_request_form(
         render_mode=render_mode_norm,
         asset_base_url=(asset_base_url or "").strip(),
         pdf_layout=pdf_layout_norm,
+        include_source_map=bool(include_source_map),
     )
 
 
