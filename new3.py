@@ -873,6 +873,7 @@ async def parse_request_form(
     asset_base_url: Annotated[str, Form(description="Prefix for images/... refs in markdown/html/content_list outputs; empty = relative refs.")] = "",
     pdf_layout: Annotated[str, Form(description="format=pdf only: auto | original | reflow")] = "",
     include_source_map: Annotated[bool, Form(description="format=html only: tag elements with data-docvortex-sources so output traces back to MiddleJson blocks")] = False,
+    inline_images: Annotated[bool, Form(description="Inline parsed images into markdown as base64 data URIs (FastGPT style). Set false to keep images/... refs, e.g. when the markdown is fed to an LLM")] = True,
 ) -> ParseRequest:
     actual_files: list[UploadFile] = []
     if files:
@@ -914,6 +915,7 @@ async def parse_request_form(
         asset_base_url=(asset_base_url or "").strip(),
         pdf_layout=pdf_layout_norm,
         include_source_map=bool(include_source_map),
+        inline_images=bool(inline_images),
     )
 
 
