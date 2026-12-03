@@ -53,6 +53,10 @@ export MINERU3_TEXT_FIXES="BAARDI=>BÁRDI,BARDIAUTÓ=>BÁRDI AUTÓ"
 # Default quality tier: flash / basic / standard / advanced.
 export MINERU3_TIER="${MINERU3_TIER:-advanced}"
 
+# Flash/TXT 原生 PDF 的逐页伪置信度整页回落阈值（0-1，官方默认 0.90；4.3.0+）。
+# 调低更积极回退布局模型（更准、更慢），调高则更多保留原生文本解析。
+# export MINERU3_FLASH_LAYOUT_CONFIDENCE=0.90
+
 # Pin the VLM engine. `auto` silently picks llama-cpp (GGUF repo) when vllm is
 # not installed; pinning makes that a clear "install vllm" failure instead.
 export MINERU3_VLM_ENGINE="${MINERU3_VLM_ENGINE:-vllm}"

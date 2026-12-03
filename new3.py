@@ -122,6 +122,12 @@ LLM_AIDED_MAX_CONCURRENCY = int(os.environ.get("MINERU3_LLM_MAX_CONCURRENCY", "1
 VLM_ENGINE = os.environ.get("MINERU3_VLM_ENGINE", "").strip().lower()
 VLM_ENGINES = ("", "auto", "vllm", "lmdeploy", "llama-cpp", "mlx")
 
+# --- Flash native-PDF layout fallback threshold (4.3.0) ---------------------
+# 4.3.0 按逐页伪置信度决定 Flash/TXT 原生 PDF 是否回退整页布局模型，
+# 阈值来自 config.flash.layout_confidence_threshold（官方默认 0.90）。
+# 空 = 保持官方默认；设置时必须是 [0, 1] 内的浮点数。
+FLASH_LAYOUT_CONFIDENCE_RAW = os.environ.get("MINERU3_FLASH_LAYOUT_CONFIDENCE", "").strip()
+
 # --- Startup VLM pre-warm ---------------------------------------------------
 # The VLM engine (vLLM) loads lazily on the first VLM-tier parse: cold ~50s,
 # warm ~2s. Pre-warming it in the background right after uvicorn starts removes
@@ -527,21 +533,41 @@ def _build_source_context(suffix: str, src: Path, req: ParseRequest) -> Optional
     )
 
 
-def _run_parse_sync(file_bytes: bytes, name: str, suffix: str, req: ParseRequest) -> ParseResult:
+class _ModelOutputParser(MinerUParser):
+    """在同步分析路径上截获原始 ModelJson。
+
+    4.2.x 起 ``ParseResult`` 不再暴露 model output（官方将其内部化），但
+    ``MinerUParser._run_analysis`` 仍返回 ``(MiddleJson, ModelJson)``，``parse``
+    会把 ModelJson 丢弃。这里保留引用，供 return_model_output=true 使用。
+    """
+
+    model_output: Any = None
+
+    def _run_analysis(self, prepared: Any) -> tuple[MiddleJson, Any]:
+        middle_json, model_output = super()._run_analysis(prepared)
+        self.model_output = model_output
+        return middle_json, model_output
+
+
+def _run_parse_sync(
+    file_bytes: bytes, name: str, suffix: str, req: ParseRequest
+) -> tuple[ParseResult, Optional[Any]]:
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"mineru3_{uuid.uuid4().hex[:8]}_"))
     try:
         src = tmp_dir / f"{name}.{suffix}"
         src.write_bytes(file_bytes)
-        parser = MinerUParser(
+        parser = _ModelOutputParser(
             tier=_effective_tier(req.tier, suffix),  # type: ignore[arg-type]
             parse_mode=req.parse_method,  # type: ignore[arg-type]
             image_analysis=req.image_analysis,
         )
-        return parser.parse(
+        result = parser.parse(
             src,
             page_range=_page_range_for(req, suffix),
             source_context=_build_source_context(suffix, src, req),
         )
+        # Only retain the (potentially large) raw model pages when requested.
+        return result, (parser.model_output if req.return_model_output else None)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -608,9 +634,9 @@ def _needs_materialize(req: ParseRequest) -> bool:
 async def parse_one(file_bytes: bytes, name: str, suffix: str, req: ParseRequest) -> FileResult:
     if _format_semaphore is not None:
         async with _format_semaphore:
-            result = await asyncio.to_thread(_run_parse_sync, file_bytes, name, suffix, req)
+            result, model_output = await asyncio.to_thread(_run_parse_sync, file_bytes, name, suffix, req)
     else:
-        result = await asyncio.to_thread(_run_parse_sync, file_bytes, name, suffix, req)
+        result, model_output = await asyncio.to_thread(_run_parse_sync, file_bytes, name, suffix, req)
 
     # Opt-in vocabulary corrections for known OCR/VLM misreads; no-op when unset.
     if TEXT_FIX_RULES:
@@ -658,11 +684,13 @@ async def parse_one(file_bytes: bytes, name: str, suffix: str, req: ParseRequest
         )
     if req.return_middle_json:
         out.middle_json = await asyncio.to_thread(materialized.to_dict)
-    if req.return_model_output:
+    if req.return_model_output and model_output is not None:
         # 3.x's _model.json equivalent: the raw pre-postprocess model pages.
-        mo = await asyncio.to_thread(lambda: getattr(result, "_model_output", None))
-        if mo is not None:
-            out.model_output = mo if isinstance(mo, dict) else mo.model_dump(mode="json", by_alias=True)
+        out.model_output = await asyncio.to_thread(
+            lambda: model_output
+            if isinstance(model_output, dict)
+            else model_output.model_dump(mode="json", by_alias=True)
+        )
     if req.return_images and assets:
         images: dict[str, str] = {}
         for rel_path, payload in assets.items():
@@ -865,6 +893,7 @@ async def parse_request_form(
     return_md: Annotated[bool, Form()] = True,
     return_content_list: Annotated[bool, Form()] = True,
     return_middle_json: Annotated[bool, Form()] = True,
+    return_model_output: Annotated[bool, Form(description="Include the raw pre-postprocess model pages (model_output) in the response")] = False,
     return_images: Annotated[bool, Form()] = True,
     response_format_zip: Annotated[bool, Form()] = False,
     format: Annotated[Optional[str], Form(description="Optional 4.0 render target: html/latex/docx/epub/pdf/content_list/content_list_v2/structured_content")] = None,
@@ -907,6 +936,7 @@ async def parse_request_form(
         return_md=return_md,
         return_content_list=return_content_list,
         return_middle_json=return_middle_json,
+        return_model_output=return_model_output,
         return_images=return_images,
         response_format_zip=response_format_zip,
         fmt=actual_format,
@@ -981,6 +1011,7 @@ async def health() -> dict[str, Any]:
         "vlm_engine": _resolved_vlm_engine or cfg.model.vlm.engine,
         "vlm_server_url": bool(cfg.model.vlm.server_url),
         "small_backend": cfg.model.small_backend,
+        "flash_layout_confidence_threshold": cfg.flash.layout_confidence_threshold,
         "text_fixes": len(TEXT_FIX_RULES),
         "llm_aided": {
             "title_leveling": cfg.llm_aided.features.title_leveling,
@@ -1235,6 +1266,30 @@ def _apply_vlm_engine() -> str:
     return resolved
 
 
+def _apply_flash_config() -> str:
+    """Apply MINERU3_FLASH_LAYOUT_CONFIDENCE to the 4.3.0 Flash fallback threshold.
+
+    The value lives in the process config singleton and is read per request by
+    the Flash/TXT native PDF path. Empty keeps the official default (0.90).
+    """
+    from mineru.config import get_config
+
+    cfg = get_config()
+    raw = FLASH_LAYOUT_CONFIDENCE_RAW
+    if not raw:
+        return f"{cfg.flash.layout_confidence_threshold:.2f} (default)"
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"MINERU3_FLASH_LAYOUT_CONFIDENCE must be a float in [0, 1], got {raw!r}"
+        ) from exc
+    if not 0.0 <= value <= 1.0:
+        raise RuntimeError(f"MINERU3_FLASH_LAYOUT_CONFIDENCE must be in [0, 1], got {value}")
+    cfg.flash.layout_confidence_threshold = value
+    return f"{value:.2f}"
+
+
 def main() -> None:
     global _format_semaphore
 
@@ -1262,12 +1317,13 @@ def main() -> None:
             logger.warning("MINERU_HOME is not set; 4.0 will use ~/.mineru/models")
         llm_aided_status = _apply_llm_aided_config()
         vlm_engine = _apply_vlm_engine()
+        flash_confidence = _apply_flash_config()
         logger.info(
             "MinerU %s | python=%s | default tier=%s | model_home=%s | cwd=%s | llm_aided=%s | text_fixes=%d "
-            "| concurrency=%d | prewarm=%s(%dp) | vlm_engine=%s",
+            "| concurrency=%d | prewarm=%s(%dp) | vlm_engine=%s | flash_conf=%s",
             mineru.version.__version__, sys.executable, DEFAULT_TIER, os.environ.get("MINERU_HOME", ""), os.getcwd(),
             llm_aided_status, len(TEXT_FIX_RULES), max(concurrency, 1),
-            "on" if _vlm_pre_warm_needed() else "off", PREWARM_PAGES, vlm_engine,
+            "on" if _vlm_pre_warm_needed() else "off", PREWARM_PAGES, vlm_engine, flash_confidence,
         )
         uvicorn.run(app, host=host, port=port, log_level="info")
 
