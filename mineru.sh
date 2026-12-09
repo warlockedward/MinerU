@@ -112,6 +112,20 @@ export MINERU3_MAX_TOTAL_MB="${MINERU3_MAX_TOTAL_MB:-200}"
 PORT="${MINERU3_PORT:-7434}"
 PIDFILE=".mineru3.pid"
 
+# --- companion services (full MinerU surface) --------------------------------
+# Official task API (:7436), Doclib document library (UDS) and the MCP adapter
+# (:7435). Set MINERU3_COMPANIONS=0 to launch only the VLM server + new3.py.
+COMPANIONS="${MINERU3_COMPANIONS:-1}"
+MINERU_BIN="$(dirname "$PYTHON")/mineru"
+MINERU_API_BIN="$(dirname "$PYTHON")/mineru-api"
+TASK_PORT="${MINERU3_TASK_PORT:-7436}"
+TASK_PIDFILE=".mineru3-task.pid"
+TASK_LOG="mineru3-task.log"
+MCP_HOST="${MINERU3_MCP_HOST:-127.0.0.1}"
+MCP_PORT="${MINERU3_MCP_PORT:-7435}"
+MCP_PIDFILE=".mineru3-mcp.pid"
+MCP_LOG="mineru3-mcp.log"
+
 stop_group() {
     local pidfile="$1" pattern="$2" label="$3"
     if [ ! -f "$pidfile" ]; then
@@ -136,6 +150,11 @@ stop_group() {
     fi
 }
 
+if [ "$COMPANIONS" = "1" ]; then
+    stop_group "$MCP_PIDFILE" "mcp_server.py --transport http" "MinerU MCP server"
+    [ -x "$MINERU_BIN" ] && "$MINERU_BIN" server stop >/dev/null 2>&1
+    stop_group "$TASK_PIDFILE" "mineru-api --host 127.0.0.1 --port $TASK_PORT" "MinerU task API"
+fi
 stop_group "$PIDFILE" "new3.py --port $PORT" "MinerU 4.x API"
 # Stop the API first so it releases its HTTP client, then the engine group.
 if [ "$START_VLM_SERVER" = "1" ] || [ -f "$VLM_PIDFILE" ]; then
@@ -187,3 +206,80 @@ fi
 setsid nohup "$PYTHON" new3.py --port "$PORT" >> mineru3.log 2>&1 &
 echo $! > "$PIDFILE"
 echo "MinerU 4.x API (new3) started: pid=$(cat "$PIDFILE"), port=$PORT, python=$PYTHON, gpu=$CUDA_VISIBLE_DEVICES, tier=$MINERU3_TIER, home=${MINERU_HOME:-$HOME/.mineru}, max_total=${MINERU3_MAX_TOTAL_MB}MB, vlm=$MINERU_MODEL_VLM_SERVER_URL, log=mineru3.log"
+
+if [ "$COMPANIONS" != "1" ]; then
+    exit 0
+fi
+
+# --- official task API (:7436) ----------------------------------------------
+# Reuses the standalone VLM server above, so it does not load a second engine.
+if [ ! -x "$MINERU_API_BIN" ]; then
+    echo "ERROR: $MINERU_API_BIN not found; cannot start the task API." >&2
+    exit 1
+fi
+setsid nohup "$MINERU_API_BIN" \
+    --host 127.0.0.1 --port "$TASK_PORT" \
+    --tier advanced --concurrency 4 \
+    --vlm-server-url "$MINERU_MODEL_VLM_SERVER_URL" \
+    >> "$TASK_LOG" 2>&1 &
+echo $! > "$TASK_PIDFILE"
+task_pid=$(cat "$TASK_PIDFILE")
+task_ready=0
+for _ in $(seq 1 120); do
+    kill -0 "$task_pid" 2>/dev/null || break
+    if "$PYTHON" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${TASK_PORT}/v1/health', timeout=2)" >/dev/null 2>&1; then
+        task_ready=1
+        break
+    fi
+    sleep 2
+done
+if [ "$task_ready" != "1" ]; then
+    echo "ERROR: task API did not become healthy on port $TASK_PORT; last log lines:" >&2
+    tail -n 30 "$TASK_LOG" >&2 || true
+    stop_group "$TASK_PIDFILE" "mineru-api --host 127.0.0.1 --port $TASK_PORT" "MinerU task API"
+    exit 1
+fi
+echo "MinerU task API started: pid=$task_pid, port=$TASK_PORT, log=$TASK_LOG"
+
+# --- Doclib document library (UDS) -------------------------------------------
+# The MCP doclib_* tools call this server. Its local parse backend is pointed at
+# the task API so ensure_parse works without a second GPU process.
+if [ -x "$MINERU_BIN" ]; then
+    "$MINERU_BIN" server start >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do
+        if "$MINERU_BIN" config set parse_server.local.mode self_hosted >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    "$MINERU_BIN" config set parse_server.local.self_hosted_url "http://127.0.0.1:${TASK_PORT}" >/dev/null 2>&1 || true
+    echo "MinerU Doclib started; local parse backend -> http://127.0.0.1:${TASK_PORT}"
+else
+    echo "WARN: $MINERU_BIN not found; Doclib tools will be unavailable." >&2
+fi
+
+# --- MCP adapter (:7435) ------------------------------------------------------
+setsid nohup "$PYTHON" mcp_server.py --transport http \
+    --host "$MCP_HOST" --port "$MCP_PORT" \
+    --base-url "http://127.0.0.1:${PORT}" \
+    --task-url "http://127.0.0.1:${TASK_PORT}" \
+    --output-dir "${MINERU_MCP_OUTPUT_DIR:-/tmp/mineru-mcp}" \
+    >> "$MCP_LOG" 2>&1 &
+echo $! > "$MCP_PIDFILE"
+mcp_pid=$(cat "$MCP_PIDFILE")
+mcp_ready=0
+for _ in $(seq 1 30); do
+    kill -0 "$mcp_pid" 2>/dev/null || break
+    if "$PYTHON" -c "import socket; socket.create_connection(('127.0.0.1', ${MCP_PORT}), 2).close()" >/dev/null 2>&1; then
+        mcp_ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$mcp_ready" != "1" ]; then
+    echo "ERROR: MCP server did not start on port $MCP_PORT; last log lines:" >&2
+    tail -n 30 "$MCP_LOG" >&2 || true
+    stop_group "$MCP_PIDFILE" "mcp_server.py --transport http" "MinerU MCP server"
+    exit 1
+fi
+echo "MinerU MCP server started: pid=$mcp_pid, endpoint=http://${MCP_HOST}:${MCP_PORT}/mcp, log=$MCP_LOG"
