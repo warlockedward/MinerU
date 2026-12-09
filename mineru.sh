@@ -1,8 +1,9 @@
 #!/bin/bash
 # MinerU 4.x API launcher (new3.py) with orphan-safe restart.
+# Two services: `mineru-kit vlm-server` (vLLM, OpenAI-compatible) and new3.py.
 # vLLM spawns EngineCore child processes; plain `kill <main>` leaves them
-# holding GPU memory as orphans. We start the server in its own process group
-# (setsid) and stop the WHOLE group on restart.
+# holding GPU memory as orphans. Each service runs in its own process group
+# (setsid) and the WHOLE group is stopped on restart.
 #
 # Interpreter: activate the env that has MinerU 4.x installed, then run this
 # script - it uses `python3` from that environment and never defines a path.
@@ -47,6 +48,33 @@ if [ -n "$CONDA_LIB" ] && [ -e "$CONDA_LIB/libstdc++.so.6" ]; then
     export LD_LIBRARY_PATH="${CONDA_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
+# --- VLM inference: standalone OpenAI-compatible vLLM server ----------------
+# The in-process engine only budgets ~6GB for the engine
+# (gpu_memory_utilization ~0.13 on a 48GB card), which caps the KV cache and
+# leaves most of the GPU unused on large documents. Running the engine as a
+# separate server lets the KV cache, prefill batch and concurrency be sized
+# explicitly below. Set MINERU_MODEL_VLM_SERVER_URL yourself to reuse an
+# external server; this script then skips the local one.
+VLM_PORT="${MINERU3_VLM_PORT:-30000}"
+# Fraction of total VRAM the vLLM server may use. GPU7 also hosts other
+# services (~21GB); start at 0.30 and lower it if the server OOMs at startup.
+VLM_GPU_MEM="${MINERU3_VLM_GPU_MEM:-0.30}"
+# One A4 page at 150dpi is a few thousand image tokens; 8192 (vLLM default)
+# only prefills 2-4 pages per scheduler step.
+VLM_MAX_BATCHED_TOKENS="${MINERU3_VLM_MAX_BATCHED_TOKENS:-32768}"
+VLM_MAX_SEQS="${MINERU3_VLM_MAX_SEQS:-64}"
+VLM_PIDFILE=".mineru3-vlm.pid"
+VLM_LOG="mineru3-vlm.log"
+MINERU_KIT="$(dirname "$PYTHON")/mineru-kit"
+# An explicit external URL wins; otherwise point new3.py at the local server
+# started below.
+if [ -n "${MINERU_MODEL_VLM_SERVER_URL:-}" ]; then
+    START_VLM_SERVER=0
+else
+    START_VLM_SERVER=1
+    export MINERU_MODEL_VLM_SERVER_URL="http://127.0.0.1:${VLM_PORT}/v1"
+fi
+
 # Known transcription fixes for this document family (wrong=>right).
 export MINERU3_TEXT_FIXES="BAARDI=>BÁRDI,BARDIAUTÓ=>BÁRDI AUTÓ"
 
@@ -59,10 +87,13 @@ export MINERU3_TIER="${MINERU3_TIER:-advanced}"
 
 # Pin the VLM engine. `auto` silently picks llama-cpp (GGUF repo) when vllm is
 # not installed; pinning makes that a clear "install vllm" failure instead.
+# With MINERU_MODEL_VLM_SERVER_URL set (the default above), new3.py only uses
+# this for its startup dependency check and /health; inference goes over HTTP.
 export MINERU3_VLM_ENGINE="${MINERU3_VLM_ENGINE:-vllm}"
 
-# Warm the VLM engine in the background at startup (~53s) so the first real
-# parse is ~2s instead of ~56s.
+# Warm the VLM engine in the background at startup so the first real parse does
+# not pay engine load plus Triton/CUDA-graph JIT. With the standalone server
+# this runs one tiny HTTP parse against it instead of loading a local engine.
 export MINERU3_PREWARM_VLM="${MINERU3_PREWARM_VLM:-1}"
 
 # Concurrent parse slots; raise only if the GPU has headroom.
@@ -106,8 +137,53 @@ stop_group() {
 }
 
 stop_group "$PIDFILE" "new3.py --port $PORT" "MinerU 4.x API"
+# Stop the API first so it releases its HTTP client, then the engine group.
+if [ "$START_VLM_SERVER" = "1" ] || [ -f "$VLM_PIDFILE" ]; then
+    stop_group "$VLM_PIDFILE" "mineru-kit vlm-server" "MinerU VLM server"
+fi
 sleep 3
+
+if [ "$START_VLM_SERVER" = "1" ]; then
+    if [ ! -x "$MINERU_KIT" ]; then
+        echo "ERROR: $MINERU_KIT not found; cannot start the local VLM server." >&2
+        echo "       Install MinerU in this env, or export MINERU_MODEL_VLM_SERVER_URL to use an external one." >&2
+        exit 1
+    fi
+    setsid nohup "$MINERU_KIT" vlm-server --engine vllm \
+        --host 127.0.0.1 --port "$VLM_PORT" \
+        --gpu-memory-utilization "$VLM_GPU_MEM" \
+        --max-num-batched-tokens "$VLM_MAX_BATCHED_TOKENS" \
+        --max-num-seqs "$VLM_MAX_SEQS" \
+        >> "$VLM_LOG" 2>&1 &
+    echo $! > "$VLM_PIDFILE"
+    echo "MinerU VLM server starting: pid=$(cat "$VLM_PIDFILE"), port=$VLM_PORT, gpu=$CUDA_VISIBLE_DEVICES, gpu_mem=$VLM_GPU_MEM, max_batched=$VLM_MAX_BATCHED_TOKENS, max_seqs=$VLM_MAX_SEQS, log=$VLM_LOG"
+
+    # vLLM spends ~30s loading weights and capturing graphs. Waiting here keeps
+    # the first parse from racing engine startup (its HTTP health probe would
+    # otherwise fail and be logged as an engine error).
+    vlm_ready=0
+    vlm_pid=$(cat "$VLM_PIDFILE")
+    for _ in $(seq 1 90); do
+        if ! kill -0 "$vlm_pid" 2>/dev/null; then
+            break
+        fi
+        if "$PYTHON" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${VLM_PORT}/health', timeout=2)" >/dev/null 2>&1; then
+            vlm_ready=1
+            break
+        fi
+        sleep 2
+    done
+    if [ "$vlm_ready" != "1" ]; then
+        echo "ERROR: VLM server did not become healthy on port $VLM_PORT; last log lines:" >&2
+        tail -n 30 "$VLM_LOG" >&2 || true
+        stop_group "$VLM_PIDFILE" "mineru-kit vlm-server" "MinerU VLM server"
+        exit 1
+    fi
+    echo "MinerU VLM server ready: $MINERU_MODEL_VLM_SERVER_URL"
+else
+    echo "Using external VLM server: $MINERU_MODEL_VLM_SERVER_URL (local engine not started)"
+fi
 
 setsid nohup "$PYTHON" new3.py --port "$PORT" >> mineru3.log 2>&1 &
 echo $! > "$PIDFILE"
-echo "MinerU 4.x API (new3) started: pid=$(cat "$PIDFILE"), port=$PORT, python=$PYTHON, gpu=$CUDA_VISIBLE_DEVICES, tier=$MINERU3_TIER, home=${MINERU_HOME:-$HOME/.mineru}, max_total=${MINERU3_MAX_TOTAL_MB}MB, log=mineru3.log"
+echo "MinerU 4.x API (new3) started: pid=$(cat "$PIDFILE"), port=$PORT, python=$PYTHON, gpu=$CUDA_VISIBLE_DEVICES, tier=$MINERU3_TIER, home=${MINERU_HOME:-$HOME/.mineru}, max_total=${MINERU3_MAX_TOTAL_MB}MB, vlm=$MINERU_MODEL_VLM_SERVER_URL, log=mineru3.log"
