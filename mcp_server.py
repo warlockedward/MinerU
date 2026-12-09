@@ -22,6 +22,12 @@ Input coverage is the full community set (29 extensions):
 Output: markdown (default) plus 9 render targets: html, latex,
 structured_content, content_list, content_list_v2, docx, epub, pdf.
 
+Large files should not travel as base64. The HTTP transport also exposes:
+  POST /upload?filename=NAME   raw octet-stream body -> {file_id}
+  GET  /files/{asset_id}/{name}  published images and binary renders
+Pass the returned file_id to parse_document; image references in Markdown are
+rewritten to public /files URLs.
+
 Transports (same code path, chosen at launch):
   stdio  - local AI clients spawn this as a subprocess:
              python mcp_server.py --transport stdio
@@ -44,7 +50,12 @@ Environment / flags:
   MINERU_MCP_HOST        --host           HTTP bind host (127.0.0.1)
   MINERU_MCP_PORT        --port           HTTP bind port (7435)
   MINERU_MCP_TIMEOUT     --timeout        per-parse timeout in seconds (600)
-  MINERU_MCP_OUTPUT_DIR  --output-dir     where docx/epub/pdf/images are saved (/tmp/mineru-mcp)
+  MINERU_MCP_OUTPUT_DIR  --output-dir     persistent uploads/assets/task results (~/.mineru/mcp)
+  MINERU_MCP_PUBLIC_URL  --public-url     externally reachable base URL for /files links
+  MINERU_MCP_API_KEY     --api-key        optional bearer token for /mcp, /upload and /files
+  MINERU_MCP_ALLOW_ANY_LOCAL_PATH --allow-any-local-path  disable file_path root checks
+  MINERU_MCP_ASSET_TTL_HOURS      --asset-ttl-hours       delete stale assets (24)
+  MINERU_MCP_MAX_INLINE_CHARS     --max-inline-chars      larger JSON becomes a resource link
 """
 
 from __future__ import annotations
@@ -53,18 +64,27 @@ import argparse
 import asyncio
 import base64
 import binascii
+import hmac
 import json
 import mimetypes
 import os
+import shutil
 import sys
-from dataclasses import dataclass
+import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 import httpx
+import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, ResourceLink, TextContent
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
 
 # Lazy ``mineru`` imports (Doclib tools) must bind the installed package, not a
 # repo checkout that happens to contain a mineru/ source tree. Same guard as
@@ -95,6 +115,15 @@ RENDER_MODES = ("", "default", "full")
 PDF_LAYOUTS = ("", "auto", "original", "reflow")
 TASK_OUTPUT_FORMATS = ("default", "docx", "html", "latex")
 
+# Uploaded inputs and published outputs live under output_dir and are reachable
+# over the MCP HTTP port, so external clients get URLs instead of base64 blobs
+# or server-local paths.
+UPLOAD_DIRNAME = "uploads"
+ASSET_DIRNAME = "served"
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+DEFAULT_ASSET_TTL_HOURS = 24
+DEFAULT_MAX_INLINE_CHARS = 120_000
+
 SERVER_INSTRUCTIONS = (
     "MinerU document parsing on a self-hosted GPU service. parse_document handles one file, "
     "parse_documents several files in one batch, service_capabilities lists every accepted "
@@ -102,9 +131,12 @@ SERVER_INSTRUCTIONS = (
     "(png/jpg/jpeg/webp/gif/bmp/tiff/tif/jp2); Word/PowerPoint/Excel (doc/docx/ppt/pptx/xls/xlsx); "
     "RTF and OpenDocument (rtf/odt/ods/odp); EPUB and OFD; HTML/MHTML (html/htm/shtml/mhtml/mht); "
     "CSV/TSV. Output: Markdown by default, plus html, latex, structured_content, content_list, "
-    "content_list_v2, docx, epub, pdf. submit_parse_task/get_parse_task/cancel_parse_task/"
-    "download_task_result use the official asynchronous task API. doclib_* tools manage a local "
-    "document library (needs `mineru server start`)."
+    "content_list_v2, docx, epub, pdf. Images and binary outputs are returned as resource_link "
+    "items; base64 is never returned. Large JSON payloads are published as files too. Large inputs "
+    "can be uploaded first via POST /upload?filename=NAME and then parsed with file_id. "
+    "submit_parse_task/get_parse_task/cancel_parse_task/download_task_result use the official "
+    "asynchronous task API. doclib_* tools manage a local document library "
+    "(needs `mineru server start`)."
 )
 
 
@@ -114,6 +146,134 @@ class ServiceConfig:
     task_url: str
     timeout: float
     output_dir: Path
+    public_url: str
+    api_key: str = ""
+    allow_any_local_path: bool = False
+    local_roots: tuple[Path, ...] = ()
+    asset_ttl_seconds: int = DEFAULT_ASSET_TTL_HOURS * 3600
+    max_inline_chars: int = DEFAULT_MAX_INLINE_CHARS
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.output_dir / UPLOAD_DIRNAME
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.output_dir / ASSET_DIRNAME
+
+
+@dataclass
+class AssetPublisher:
+    """Publish generated files and expose them as URLs or file:// resources."""
+
+    config: ServiceConfig
+    asset_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    directory: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.directory is None:
+            self.directory = self.config.assets_dir / self.asset_id
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def root(self) -> Path:
+        assert self.directory is not None
+        return self.directory
+
+    def uri(self, name: str) -> str:
+        """Public URL when serving HTTP, otherwise a local file:// URI."""
+        path = self.root / Path(name).name
+        if self.config.public_url:
+            return f"{self.config.public_url}/files/{self.asset_id}/{quote(path.name)}"
+        return path.as_uri()
+
+    def write(self, name: str, data: bytes) -> tuple[Path, str]:
+        path = self.root / Path(name).name
+        path.write_bytes(data)
+        return path, self.uri(path.name)
+
+    def link(self, name: str, mime_type: str | None = None) -> ResourceLink:
+        path = self.root / Path(name).name
+        size = path.stat().st_size if path.exists() else None
+        return ResourceLink(
+            type="resource_link",
+            uri=self.uri(path.name),
+            name=path.name,
+            mimeType=mime_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            size=size,
+        )
+
+
+class StaticBearerAuth:
+    """ASGI middleware requiring ``Authorization: Bearer <key>`` on every route
+    except /healthz. Empty key disables auth; FastMCP's OAuth verifier needs a
+    full OAuth setup, which is overkill for an internal static token."""
+
+    def __init__(self, app: Any, api_key: str) -> None:
+        self.app = app
+        self.api_key = api_key
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") != "/healthz":
+            headers = {key.lower(): value for key, value in scope.get("headers", [])}
+            header = headers.get(b"authorization", b"").decode("latin-1")
+            valid = header.lower().startswith("bearer ") and hmac.compare_digest(
+                header[7:].strip(), self.api_key
+            )
+            if not valid:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"www-authenticate", b"Bearer"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b'{"error":"Unauthorized"}'})
+                return
+        await self.app(scope, receive, send)
+
+
+_last_cleanup = 0.0
+
+
+def _maybe_cleanup(config: ServiceConfig) -> None:
+    """Delete stale uploads/assets at most once every ten minutes."""
+    global _last_cleanup
+    if config.asset_ttl_seconds <= 0:
+        return
+    now = time.monotonic()
+    if now - _last_cleanup < 600:
+        return
+    _last_cleanup = now
+    cutoff = time.time() - config.asset_ttl_seconds
+    for base in (config.uploads_dir, config.assets_dir):
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            try:
+                if child.stat().st_mtime < cutoff:
+                    shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
+def _authorized(config: ServiceConfig, request: Request) -> bool:
+    if not config.api_key:
+        return True
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        return False
+    return hmac.compare_digest(header[7:].strip(), config.api_key)
+
+
+def _restricted_path(config: ServiceConfig) -> bool:
+    return not config.allow_any_local_path and bool(config.local_roots or config.output_dir)
+
+
+_STARTED_AT = time.time()
 
 
 # ---------------------------------------------------------------------------
@@ -150,16 +310,46 @@ def _check_extension(name: str) -> str:
     return suffix
 
 
-def _load_source(file_path: str, file_base64: str, filename: str) -> tuple[bytes, str]:
-    """Resolve one tool argument pair into (bytes, filename)."""
-    has_path = bool(file_path.strip())
-    has_base64 = bool(file_base64.strip())
-    if has_path == has_base64:
-        raise ToolError("Provide exactly one of file_path or file_base64.")
-    if has_path:
+def _load_source(
+    config: ServiceConfig,
+    file_path: str,
+    file_base64: str,
+    filename: str,
+    file_id: str = "",
+) -> tuple[bytes, str]:
+    """Resolve one tool argument into (bytes, filename).
+
+    Exactly one of file_path, file_base64 or file_id must be supplied. In HTTP
+    mode file_path is limited to output_dir and configured --local-root paths
+    unless --allow-any-local-path is set.
+    """
+    provided = [bool(file_path.strip()), bool(file_base64.strip()), bool(file_id.strip())]
+    if sum(provided) != 1:
+        raise ToolError("Provide exactly one of file_path, file_base64 or file_id.")
+    if file_path.strip():
         path = Path(file_path).expanduser()
         if not path.is_file():
             raise ToolError(f"file_path is not a readable file: {path}")
+        if _restricted_path(config):
+            resolved = path.resolve()
+            roots = (config.output_dir, *config.local_roots)
+            if not any(resolved.is_relative_to(root.expanduser().resolve()) for root in roots):
+                allowed = ", ".join(str(root) for root in roots)
+                raise ToolError(
+                    f"file_path is outside the allowed roots ({allowed}). "
+                    "Upload the file via POST /upload and pass file_id, or configure --local-root."
+                )
+        _check_extension(path.name)
+        return path.read_bytes(), path.name
+    if file_id.strip():
+        upload_id = file_id.strip()
+        if not upload_id.isalnum():
+            raise ToolError(f"Invalid file_id: {upload_id}")
+        directory = config.uploads_dir / upload_id
+        files = sorted(item for item in directory.glob("*") if item.is_file()) if directory.is_dir() else []
+        if not files:
+            raise ToolError(f"Unknown or expired file_id: {upload_id}. Upload it again via POST /upload.")
+        path = files[0]
         _check_extension(path.name)
         return path.read_bytes(), path.name
 
@@ -290,33 +480,53 @@ def _first_result(payload: dict) -> dict:
     return {}
 
 
-def _save_binary(config: ServiceConfig, payload: dict, name: str, fmt: str) -> str:
+def _publish_binary(publisher: AssetPublisher, payload: dict, name: str, fmt: str) -> ResourceLink:
     encoded = payload.get("format_content_b64")
     if not encoded:
         raise ToolError(f"Service returned no binary content for format={fmt}.")
-    config.output_dir.mkdir(parents=True, exist_ok=True)
-    path = config.output_dir / f"{Path(name).stem}.{fmt}"
-    path.write_bytes(base64.b64decode(encoded))
-    return str(path)
+    path, _ = publisher.write(f"{Path(name).stem}.{fmt}", base64.b64decode(encoded))
+    return publisher.link(path.name)
 
 
-def _save_images(config: ServiceConfig, payload: dict, name: str) -> list[str]:
-    """Write the returned image map next to binary render targets."""
+def _publish_images(publisher: AssetPublisher, payload: dict) -> list[tuple[str, ResourceLink]]:
+    """Decode the returned image map into files and resource links.
+
+    Returns ``(original_name, ResourceLink)`` pairs; base64 never reaches the client.
+    """
     images = payload.get("images")
     if not isinstance(images, dict) or not images:
         return []
-    target = config.output_dir / "images" / Path(name).stem
-    target.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
+    published: list[tuple[str, ResourceLink]] = []
     for image_name, data_uri in images.items():
         if not isinstance(data_uri, str) or "," not in data_uri:
             continue
         try:
-            target.joinpath(Path(image_name).name).write_bytes(base64.b64decode(data_uri.split(",", 1)[1]))
-            saved.append(str(target / Path(image_name).name))
+            path, _ = publisher.write(image_name, base64.b64decode(data_uri.split(",", 1)[1]))
         except (binascii.Error, ValueError, OSError):
             continue
-    return saved
+        published.append((Path(image_name).name, publisher.link(path.name)))
+    return published
+
+
+def _rewrite_image_refs(text: str, published: list[tuple[str, ResourceLink]]) -> str:
+    """Point relative image references at their published resource URI.
+
+    Covers Markdown links, HTML src attributes and CSS url().
+    """
+    for image_name, link in published:
+        url = str(link.uri)
+        candidates = {image_name, Path(image_name).name}
+        if "_" in image_name:
+            candidates.add(image_name.rsplit("_", 1)[1])
+        for candidate in candidates:
+            for ref in (
+                f"](images/{candidate})",
+                f'src="images/{candidate}"',
+                f"src='images/{candidate}'",
+                f"url(images/{candidate})",
+            ):
+                text = text.replace(ref, ref.replace(f"images/{candidate}", url))
+    return text
 
 
 def _single_result(
@@ -329,9 +539,27 @@ def _single_result(
     return_middle_json: bool,
     return_model_output: bool,
     return_images: bool,
-) -> str:
+    rewrite_images: bool,
+) -> CallToolResult:
     parts = [_header(payload)]
-    markdown = payload.get("markdown")
+    markdown = payload.get("markdown") or ""
+    links: list[ResourceLink] = []
+    publisher: AssetPublisher | None = None
+
+    def ensure_publisher() -> AssetPublisher:
+        nonlocal publisher
+        if publisher is None:
+            publisher = AssetPublisher(config)
+        return publisher
+
+    published: list[tuple[str, ResourceLink]] = []
+    if isinstance(payload.get("images"), dict) and payload["images"]:
+        published = _publish_images(ensure_publisher(), payload)
+        if rewrite_images and markdown:
+            markdown = _rewrite_image_refs(markdown, published)
+        if return_images:
+            links.extend(link for _, link in published)
+
     parts.extend(["", markdown or "(no text extracted)"])
 
     if fmt:
@@ -339,28 +567,62 @@ def _single_result(
         if isinstance(content, (dict, list)):
             content = json.dumps(content, ensure_ascii=False)
         if isinstance(content, str):
+            if rewrite_images and fmt == "html" and published:
+                content = _rewrite_image_refs(content, published)
             parts.extend(["", f"===== {fmt} =====", content])
         elif fmt in BINARY_FORMATS:
-            parts.extend(["", f"===== {fmt} =====", f"binary output: {_save_binary(config, payload, name, fmt)}"])
+            link = _publish_binary(ensure_publisher(), payload, name, fmt)
+            links.append(link)
+            parts.extend(["", f"===== {fmt} =====", f"download: {link.uri}"])
+
+    def add_json(label: str, value: Any) -> None:
+        text = value if isinstance(value, str) else _text(value)
+        if len(text) <= config.max_inline_chars:
+            parts.extend(["", f"===== {label} =====", text])
+            return
+        path, _ = ensure_publisher().write(
+            f"{Path(name).stem}_{label}.json", text.encode("utf-8")
+        )
+        link = ensure_publisher().link(path.name, "application/json")
+        links.append(link)
+        parts.extend(["", f"===== {label} =====", f"large output: {link.uri}"])
 
     per_file = _first_result(payload)
     if return_content_list:
         value = per_file.get("content_list") or payload.get("content_list")
         if value:
-            parts.extend(["", "===== content_list =====", value if isinstance(value, str) else _text(value)])
+            add_json("content_list", value)
     if return_middle_json:
         value = per_file.get("middle_json")
         if value:
-            parts.extend(["", "===== middle_json =====", value if isinstance(value, str) else _text(value)])
+            add_json("middle_json", value)
     if return_model_output:
         value = per_file.get("model_output") or payload.get("model_output")
         if value:
-            parts.extend(["", "===== model_output =====", value if isinstance(value, str) else _text(value)])
-    if return_images:
-        saved = _save_images(config, payload, name)
-        if saved:
-            parts.extend(["", f"===== images ({len(saved)}) =====", "\n".join(saved)])
-    return "\n".join(parts)
+            add_json("model_output", value)
+    if return_images and published:
+        parts.extend(["", f"===== images ({len(published)}) ====="])
+
+    structured: dict[str, Any] = {
+        "backend": payload.get("backend"),
+        "version": payload.get("version"),
+        "pages": payload.get("pages"),
+        "markdown": markdown or None,
+        "format": fmt or None,
+        "images": [
+            {"name": link.name, "uri": str(link.uri), "mimeType": link.mimeType}
+            for _, link in published
+        ],
+        "outputs": [
+            {"name": link.name, "uri": str(link.uri), "mimeType": link.mimeType}
+            for link in links
+            if link not in [item for _, item in published]
+        ],
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text="\n".join(parts)), *links],
+        structuredContent=structured,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +632,7 @@ def _single_result(
 
 def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
     """Create the MCP server; tools close over ``config`` instead of globals."""
+    _maybe_cleanup(config)
     server = FastMCP(
         name="mineru",
         instructions=SERVER_INSTRUCTIONS,
@@ -378,12 +641,92 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         streamable_http_path="/mcp",
     )
 
+    # ---- HTTP file endpoints -------------------------------------------------
+    # External MCP clients cannot resolve server-local paths. Raw inputs can be
+    # POSTed here, and every generated image/binary is served from /files.
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> Response:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": "mineru-mcp",
+                "uptime_seconds": round(time.time() - _STARTED_AT, 1),
+                "public_url": config.public_url or None,
+                "auth_required": bool(config.api_key),
+            }
+        )
+
+    @server.custom_route("/upload", methods=["POST", "PUT"])
+    async def upload(request: Request) -> Response:
+        if not _authorized(config, request):
+            return JSONResponse(
+                {"error": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
+            )
+        _maybe_cleanup(config)
+        filename = request.query_params.get("filename") or request.headers.get("x-filename") or ""
+        name = Path(filename).name
+        try:
+            _check_extension(name)
+        except ToolError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        upload_id = uuid.uuid4().hex
+        directory = config.uploads_dir / upload_id
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
+        size = 0
+        try:
+            with path.open("wb") as handle:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise ValueError("too large")
+                    handle.write(chunk)
+        except ValueError:
+            path.unlink(missing_ok=True)
+            return JSONResponse(
+                {"error": f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)}MB."}, status_code=413
+            )
+        if size == 0:
+            path.unlink(missing_ok=True)
+            return JSONResponse({"error": "Empty upload."}, status_code=400)
+        return JSONResponse(
+            {
+                "file_id": upload_id,
+                "file_name": name,
+                "size": size,
+                "parse_hint": {"tool": "parse_document", "arguments": {"file_id": upload_id}},
+            }
+        )
+
+    @server.custom_route("/files/{asset_id}/{name:path}", methods=["GET"])
+    async def serve_file(request: Request) -> Response:
+        if not _authorized(config, request):
+            return JSONResponse(
+                {"error": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
+            )
+        asset_id = request.path_params.get("asset_id", "")
+        name = request.path_params.get("name", "")
+        if not asset_id.isalnum() or not name:
+            return JSONResponse({"error": "Not found."}, status_code=404)
+        root = (config.assets_dir / asset_id).resolve()
+        path = (root / name).resolve()
+        if root not in path.parents or not path.is_file():
+            return JSONResponse({"error": "Not found."}, status_code=404)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+
     # ---- synchronous parsing -------------------------------------------------
 
     async def parse_document(
-        file_path: Annotated[str, Field(description="Local path to the document. Use this OR file_base64.")] = "",
+        file_path: Annotated[str, Field(description="Local path to the document. Use this OR file_base64 OR file_id.")] = "",
         file_base64: Annotated[
-            str, Field(description="Base64 file content for remote callers. Requires filename. Use this OR file_path.")
+            str,
+            Field(description="Base64 content for small remote files. Requires filename. Prefer file_id for large files."),
+        ] = "",
+        file_id: Annotated[
+            str,
+            Field(description="Upload id from POST /upload?filename=NAME. Use this OR file_path/file_base64."),
         ] = "",
         filename: Annotated[str, Field(description="Original name including extension; required with file_base64.")] = "",
         tier: Annotated[
@@ -423,7 +766,7 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         ] = False,
         inline_images: Annotated[
             bool,
-            Field(description="Inline images into Markdown as base64 data URIs. Keep false when feeding an LLM."),
+            Field(description="Inline images into Markdown as base64 data URIs. Not recommended: very large."),
         ] = False,
         return_content_list: Annotated[bool, Field(description="Also return the content_list JSON.")] = False,
         return_middle_json: Annotated[bool, Field(description="Also return the raw middle_json protocol.")] = False,
@@ -431,11 +774,11 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             bool, Field(description="Also return the raw pre-postprocess model pages (large).")
         ] = False,
         return_images: Annotated[
-            bool, Field(description="Save parsed images to output_dir and list their paths.")
-        ] = False,
-    ) -> str:
-        """Parse one document and return Markdown plus any requested render target."""
-        data, name = _load_source(file_path, file_base64, filename)
+            bool, Field(description="Publish parsed images and list their resource links (base64 is never returned).")
+        ] = True,
+    ) -> Any:
+        """Parse one document and return Markdown plus any requested render target. Images become resource links."""
+        data, name = _load_source(config, file_path, file_base64, filename, file_id)
         fmt = format.strip().lower()
         _validate_options(
             tier=tier,
@@ -476,6 +819,7 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             return_middle_json=return_middle_json,
             return_model_output=return_model_output,
             return_images=return_images,
+            rewrite_images=not inline_images and not asset_base_url.strip(),
         )
 
     async def parse_documents(
@@ -491,11 +835,11 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         page_range: Annotated[str, Field(description='PDF page ranges, e.g. "1-5,8". PDF only.')] = "",
         render_mode: Annotated[str, Field(description="default or full. Empty = default.")] = "",
         asset_base_url: Annotated[str, Field(description="Prefix for images/... references. Empty = relative.")] = "",
-    ) -> str:
+    ) -> Any:
         """Parse several documents in one batch and return the concatenated Markdown, each part marked with its source file."""
         if not file_paths:
             raise ToolError("file_paths is empty.")
-        sources = [_load_source(path, "", "") for path in file_paths]
+        sources = [_load_source(config, path, "", "") for path in file_paths]
         _validate_options(
             tier=tier,
             parse_method=parse_method,
@@ -513,16 +857,51 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             return_content_list=False,
             return_middle_json=False,
             return_model_output=False,
-            return_images=False,
+            return_images=True,
             render_mode=render_mode,
             asset_base_url=asset_base_url,
             source_encoding="",
             inline_images=False,
         )
         payload = await _post_files(config, sources, fields)
-        return "\n".join([_header(payload), "", payload.get("markdown") or "(no text extracted)"])
+        markdown = payload.get("markdown") or ""
+        links: list[ResourceLink] = []
+        images_structured: list[dict[str, Any]] = []
+        results = payload.get("results")
+        if not asset_base_url.strip() and isinstance(results, dict):
+            for file_name, data in results.items():
+                images = data.get("images") if isinstance(data, dict) else None
+                if not isinstance(images, dict) or not images:
+                    continue
+                published = _publish_images(AssetPublisher(config), {"images": images})
+                marker = f"<!-- file: {file_name} -->"
+                start = markdown.find(marker)
+                if start >= 0:
+                    following = markdown.find("<!-- file: ", start + len(marker))
+                    end = following if following != -1 else len(markdown)
+                    markdown = (
+                        markdown[:start]
+                        + _rewrite_image_refs(markdown[start:end], published)
+                        + markdown[end:]
+                    )
+                for _, link in published:
+                    links.append(link)
+                    images_structured.append(
+                        {"name": link.name, "uri": str(link.uri), "mimeType": link.mimeType}
+                    )
+        text = "\n".join([_header(payload), "", markdown or "(no text extracted)"])
+        return CallToolResult(
+            content=[TextContent(type="text", text=text), *links],
+            structuredContent={
+                "backend": payload.get("backend"),
+                "version": payload.get("version"),
+                "pages": payload.get("pages"),
+                "markdown": markdown or None,
+                "images": images_structured,
+            },
+        )
 
-    async def service_capabilities() -> str:
+    async def service_capabilities() -> dict[str, Any]:
         """List every accepted input type, output format and parse option, plus live service status."""
         result: dict[str, Any] = {
             "input_extensions": sorted(INPUT_EXTENSIONS),
@@ -535,10 +914,27 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             "tiers": list(TIERS),
             "ocr_modes": list(OCR_MODES),
             "task_output_formats": list(TASK_OUTPUT_FORMATS),
+            "upload": (
+                {
+                    "url": f"{config.public_url}/upload?filename=NAME",
+                    "method": "POST",
+                    "content_type": "application/octet-stream",
+                    "max_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+                    "then": "call parse_document with file_id=<returned file_id>",
+                }
+                if config.public_url
+                else {"mode": "stdio", "note": "Use file_path or file_base64; no HTTP listener is running."}
+            ),
+            "file_serving": (
+                {"url": f"{config.public_url}/files/{{asset_id}}/{{name}}"}
+                if config.public_url
+                else {"mode": "stdio", "note": "Generated files use file:// resource links."}
+            ),
             "notes": [
                 "tier applies to PDF and images; Office/RTF/OpenDocument/EPUB/OFD/HTML/MHTML/CSV/TSV are parsed natively.",
                 "page_range applies to PDF only; other formats are parsed as a whole document.",
-                "docx, epub and pdf outputs are saved to output_dir and their paths are returned.",
+                "Images and docx/epub/pdf outputs are returned as resource_link items; base64 is never returned.",
+                "Prefer POST /upload + file_id over base64 for large remote inputs.",
             ],
         }
         try:
@@ -558,9 +954,9 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
                 result["service"] = {"error": _error_text(response)}
         except httpx.HTTPError as exc:
             result["service"] = {"error": f"Cannot reach {config.base_url}: {exc}"}
-        return _text(result)
+        return result
 
-    async def service_health() -> str:
+    async def service_health() -> dict[str, Any]:
         """Report MinerU service liveness, version, tiers, formats and the active VLM engine."""
         try:
             async with httpx.AsyncClient(timeout=min(config.timeout, 30.0)) as client:
@@ -569,11 +965,11 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             raise ToolError(f"Cannot reach MinerU service at {config.base_url}: {exc}") from exc
         if response.status_code != 200:
             raise ToolError(_error_text(response))
-        return _text(response.json())
+        return response.json()
 
     # ---- official async task API --------------------------------------------
 
-    async def service_task_health() -> str:
+    async def service_task_health() -> dict[str, Any]:
         """Report the official task API liveness and supported tiers/models."""
         try:
             async with httpx.AsyncClient(timeout=min(config.timeout, 30.0)) as client:
@@ -582,7 +978,7 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             raise ToolError(f"Cannot reach task API at {config.task_url}: {exc}") from exc
         if response.status_code != 200:
             raise ToolError(_error_text(response))
-        return _text(response.json())
+        return response.json()
 
     async def submit_parse_task(
         file_paths: Annotated[list[str] | None, Field(description="Local paths to submit. Use this OR file_base64.")] = None,
@@ -599,13 +995,13 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             list[str] | None,
             Field(description="Task result formats: default, docx, html, latex. Empty = default (zip)."),
         ] = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Submit an asynchronous parse task: creates the task, uploads bytes and returns the task_id."""
         sources: list[tuple[bytes, str]] = []
         if file_paths:
-            sources.extend(_load_source(path, "", "") for path in file_paths)
+            sources.extend(_load_source(config, path, "", "") for path in file_paths)
         if file_base64.strip():
-            sources.append(_load_source("", file_base64, filename))
+            sources.append(_load_source(config, "", file_base64, filename))
         if not sources:
             raise ToolError("Provide file_paths or file_base64.")
         if tier.strip() and tier.strip().lower() not in TIERS:
@@ -649,11 +1045,11 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             raise ToolError(f"Cannot reach task API at {config.task_url}: {exc}") from exc
 
         payload["uploaded_files"] = uploads
-        return _text(payload)
+        return payload
 
     async def get_parse_task(
         task_id: Annotated[str, Field(description="Task id returned by submit_parse_task.")],
-    ) -> str:
+    ) -> dict[str, Any]:
         """Return task status, per-file state and result URLs."""
         try:
             async with httpx.AsyncClient(timeout=min(config.timeout, 60.0)) as client:
@@ -662,11 +1058,11 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             raise ToolError(f"Cannot reach task API at {config.task_url}: {exc}") from exc
         if response.status_code != 200:
             raise ToolError(_error_text(response))
-        return _text(response.json())
+        return response.json()
 
     async def cancel_parse_task(
         task_id: Annotated[str, Field(description="Task id to cancel.")],
-    ) -> str:
+    ) -> dict[str, Any]:
         """Cancel a running or waiting parse task; completed files keep their results."""
         try:
             async with httpx.AsyncClient(timeout=min(config.timeout, 60.0)) as client:
@@ -675,21 +1071,20 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
             raise ToolError(f"Cannot reach task API at {config.task_url}: {exc}") from exc
         if response.status_code != 200:
             raise ToolError(_error_text(response))
-        return _text(response.json())
+        return response.json()
 
     async def download_task_result(
         task_id: Annotated[str, Field(description="Completed task id.")],
-    ) -> str:
-        """Download every completed file's result into output_dir and return the saved paths."""
+    ) -> dict[str, Any]:
+        """Download every completed file's result and return resource links."""
         try:
             async with httpx.AsyncClient(timeout=config.timeout) as client:
                 response = await client.get(f"{config.task_url}/v1/tasks/{task_id}")
                 if response.status_code != 200:
                     raise ToolError(_error_text(response))
                 task = response.json()
-                target = config.output_dir / "tasks" / task_id
-                target.mkdir(parents=True, exist_ok=True)
-                saved: list[str] = []
+                publisher = AssetPublisher(config)
+                saved: list[dict[str, Any]] = []
                 for item in task.get("files", []):
                     result_url = item.get("result_url")
                     if not result_url:
@@ -700,33 +1095,31 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
                             f"Result download failed for {item.get('file_name')}: {_error_text(download)}"
                         )
                     extension = _result_extension(download.headers.get("content-type", ""))
-                    path = target / f"{Path(item.get('file_name', 'result')).stem}{extension}"
-                    path.write_bytes(download.content)
-                    saved.append(str(path))
+                    file_name = f"{Path(item.get('file_name', 'result')).stem}{extension}"
+                    path, uri = publisher.write(file_name, download.content)
+                    saved.append({"name": path.name, "uri": uri, "mimeType": mimetypes.guess_type(path.name)[0]})
         except httpx.HTTPError as exc:
             raise ToolError(f"Cannot reach task API at {config.task_url}: {exc}") from exc
         if not saved:
             raise ToolError("No completed result files were found for this task.")
-        return _text({"task_id": task_id, "saved": saved})
+        return {"task_id": task_id, "files": saved}
 
     # ---- Doclib (lazy mineru import) ----------------------------------------
 
-    async def doclib_status() -> str:
+    async def doclib_status() -> dict[str, Any]:
         """Report the local Doclib server status (requires `mineru server start`)."""
-        return _text(await asyncio.to_thread(_doclib_call, "get_server_status"))
+        return await asyncio.to_thread(_doclib_call, "get_server_status")
 
     async def doclib_scan(
         path: Annotated[str, Field(description="Directory or file to index into the document library.")],
         kind: Annotated[str, Field(description="Scan kind, e.g. manual.")] = "manual",
         source: Annotated[str, Field(description="Scan source label: sdk, cli, api, watch, system or unknown.")] = "sdk",
-    ) -> str:
+    ) -> dict[str, Any]:
         """Scan a directory/file and register its documents in Doclib."""
-        return _text(
-            await asyncio.to_thread(
-                _doclib_call,
-                "create_scan",
-                request=_doclib_model("ScanRequest", path=path, kind=kind, source=source),
-            )
+        return await asyncio.to_thread(
+            _doclib_call,
+            "create_scan",
+            request=_doclib_model("ScanRequest", path=path, kind=kind, source=source),
         )
 
     async def doclib_parse(
@@ -735,21 +1128,19 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         page_range: Annotated[str, Field(description="PDF page ranges. Empty = all pages.")] = "",
         force: Annotated[bool, Field(description="Re-parse even when a cached result exists.")] = False,
         remote: Annotated[bool, Field(description="Use the remote parse server instead of the local one.")] = False,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Ensure a document is parsed into Doclib (cached where possible)."""
-        return _text(
-            await asyncio.to_thread(
-                _doclib_call,
-                "ensure_parse",
-                request=_doclib_model(
-                    "ParseRequest",
-                    path=path,
-                    tier=tier.strip() or None,
-                    page_range=page_range.strip() or None,
-                    force=force,
-                    remote=remote,
-                ),
-            )
+        return await asyncio.to_thread(
+            _doclib_call,
+            "ensure_parse",
+            request=_doclib_model(
+                "ParseRequest",
+                path=path,
+                tier=tier.strip() or None,
+                page_range=page_range.strip() or None,
+                force=force,
+                remote=remote,
+            ),
         )
 
     async def doclib_search(
@@ -758,31 +1149,26 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         tier: Annotated[str, Field(description="Optional parse tier filter.")] = "",
         limit: Annotated[int, Field(description="Maximum results.")] = 20,
         offset: Annotated[int, Field(description="Pagination offset.")] = 0,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Search indexed document content in Doclib."""
-        return _text(
-            await asyncio.to_thread(
-                _doclib_call,
-                "search",
-                query=query,
-                file_type=file_type.strip() or None,
-                tier=tier.strip() or None,
-                limit=limit,
-                offset=offset,
-            )
+        return await asyncio.to_thread(
+            _doclib_call,
+            "search",
+            query=query,
+            file_type=file_type.strip() or None,
+            tier=tier.strip() or None,
+            limit=limit,
+            offset=offset,
         )
 
     async def doclib_list_docs(
         file_type: Annotated[str, Field(description="Optional file type filter.")] = "",
         limit: Annotated[int, Field(description="Maximum documents.")] = 50,
         offset: Annotated[int, Field(description="Pagination offset.")] = 0,
-    ) -> str:
+    ) -> dict[str, Any]:
         """List documents known to Doclib."""
-        return _text(
-            await asyncio.to_thread(
-                _doclib_call,
-                "list_docs", file_type=file_type.strip() or None, limit=limit, offset=offset
-            )
+        return await asyncio.to_thread(
+            _doclib_call, "list_docs", file_type=file_type.strip() or None, limit=limit, offset=offset
         )
 
     async def doclib_read(
@@ -793,34 +1179,30 @@ def build_server(config: ServiceConfig, *, host: str, port: int) -> FastMCP:
         page_range: Annotated[str, Field(description="Optional PDF page range.")] = "",
         after: Annotated[str, Field(description="Continuation cursor from a previous truncated response.")] = "",
         limit: Annotated[int, Field(description="Maximum characters.")] = 30000,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Read parsed document content from Doclib, by locator or by document reference."""
         if locator.strip():
-            return _text(
-                await asyncio.to_thread(
-                    _doclib_call,
-                    "read_content",
-                    locator=locator.strip(),
-                    after=after.strip() or None,
-                    limit=limit,
-                    format=format.strip() or "markdown",
-                )
+            return await asyncio.to_thread(
+                _doclib_call,
+                "read_content",
+                locator=locator.strip(),
+                after=after.strip() or None,
+                limit=limit,
+                format=format.strip() or "markdown",
             )
         if not doc_ref.strip():
             raise ToolError("Provide locator, or doc_ref with tier.")
         if not tier.strip():
             raise ToolError("tier is required when reading by doc_ref.")
-        return _text(
-            await asyncio.to_thread(
-                _doclib_call,
-                "get_doc_content",
-                doc_ref=doc_ref.strip(),
-                tier=tier.strip(),
-                page_range=page_range.strip() or None,
-                after=after.strip() or None,
-                limit=limit,
-                format=format.strip() or "markdown",
-            )
+        return await asyncio.to_thread(
+            _doclib_call,
+            "get_doc_content",
+            doc_ref=doc_ref.strip(),
+            tier=tier.strip(),
+            page_range=page_range.strip() or None,
+            after=after.strip() or None,
+            limit=limit,
+            format=format.strip() or "markdown",
         )
 
     server.add_tool(parse_document, name="parse_document")
@@ -932,23 +1314,77 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-dir",
-        default=os.environ.get("MINERU_MCP_OUTPUT_DIR", "/tmp/mineru-mcp"),
-        help="Directory for binary render targets, images and task results",
+        default=os.environ.get("MINERU_MCP_OUTPUT_DIR", str(Path.home() / ".mineru" / "mcp")),
+        help="Persistent directory for uploads, published files and task results",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=os.environ.get("MINERU_MCP_PUBLIC_URL", ""),
+        help="Externally reachable base URL for published files; empty in stdio mode yields file:// URIs",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("MINERU_MCP_API_KEY", ""),
+        help="Optional bearer token required for /mcp, /upload and /files",
+    )
+    parser.add_argument(
+        "--local-root",
+        action="append",
+        default=[],
+        help="Allow file_path inputs under this root (repeatable). output_dir is always allowed.",
+    )
+    parser.add_argument(
+        "--allow-any-local-path",
+        action="store_true",
+        default=os.environ.get("MINERU_MCP_ALLOW_ANY_LOCAL_PATH", "").strip().lower() in ("1", "true", "yes", "on"),
+        help="Disable the file_path root restriction (trusted local deployments)",
+    )
+    parser.add_argument(
+        "--asset-ttl-hours",
+        type=float,
+        default=float(os.environ.get("MINERU_MCP_ASSET_TTL_HOURS", str(DEFAULT_ASSET_TTL_HOURS))),
+        help="Delete uploads/published files older than this many hours (0 disables)",
+    )
+    parser.add_argument(
+        "--max-inline-chars",
+        type=int,
+        default=int(os.environ.get("MINERU_MCP_MAX_INLINE_CHARS", str(DEFAULT_MAX_INLINE_CHARS))),
+        help="Larger JSON sections are published as resource links instead of inline text",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
+    if args.transport == "stdio":
+        # No HTTP listener in stdio mode: published files use file:// URIs and
+        # local paths are trusted like any other local MCP server.
+        public_url = args.public_url.rstrip("/")
+        allow_any_local = True
+    else:
+        public_url = (args.public_url or f"http://127.0.0.1:{args.port}").rstrip("/")
+        allow_any_local = args.allow_any_local_path
     config = ServiceConfig(
         base_url=args.base_url.rstrip("/"),
         task_url=args.task_url.rstrip("/"),
         timeout=args.timeout,
         output_dir=Path(args.output_dir).expanduser(),
+        public_url=public_url,
+        api_key=args.api_key.strip() if args.transport == "http" else "",
+        allow_any_local_path=allow_any_local,
+        local_roots=tuple(Path(root).expanduser() for root in args.local_root),
+        asset_ttl_seconds=max(0, int(args.asset_ttl_hours * 3600)),
+        max_inline_chars=max(0, args.max_inline_chars),
     )
     server = build_server(config, host=args.host, port=args.port)
-    # stdout belongs to the MCP protocol in stdio mode; FastMCP logs to stderr.
-    server.run(transport="streamable-http" if args.transport == "http" else "stdio")
+    if args.transport == "http":
+        app = server.streamable_http_app()
+        if config.api_key:
+            app = StaticBearerAuth(app, config.api_key)
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    else:
+        # stdout belongs to the MCP protocol in stdio mode; FastMCP logs to stderr.
+        server.run(transport="stdio")
 
 
 if __name__ == "__main__":

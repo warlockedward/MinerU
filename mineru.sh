@@ -118,13 +118,22 @@ PIDFILE=".mineru3.pid"
 COMPANIONS="${MINERU3_COMPANIONS:-1}"
 MINERU_BIN="$(dirname "$PYTHON")/mineru"
 MINERU_API_BIN="$(dirname "$PYTHON")/mineru-api"
+TASK_HOST="${MINERU3_TASK_HOST:-0.0.0.0}"
 TASK_PORT="${MINERU3_TASK_PORT:-7436}"
 TASK_PIDFILE=".mineru3-task.pid"
 TASK_LOG="mineru3-task.log"
-MCP_HOST="${MINERU3_MCP_HOST:-127.0.0.1}"
+MCP_HOST="${MINERU3_MCP_HOST:-0.0.0.0}"
 MCP_PORT="${MINERU3_MCP_PORT:-7435}"
+MCP_PUBLIC_URL="${MINERU3_MCP_PUBLIC_URL:-http://$(hostname -I 2>/dev/null | awk '{print $1}'):${MCP_PORT}}"
 MCP_PIDFILE=".mineru3-mcp.pid"
 MCP_LOG="mineru3-mcp.log"
+# Persistent MCP data (uploads + published files) and internal-deployment policy.
+export MINERU_MCP_OUTPUT_DIR="${MINERU_MCP_OUTPUT_DIR:-${MINERU_HOME:-$HOME/.mineru}/mcp}"
+export MINERU_MCP_ALLOW_ANY_LOCAL_PATH="${MINERU_MCP_ALLOW_ANY_LOCAL_PATH:-1}"
+MCP_AUTH_FLAGS=()
+if [ -n "${MINERU3_MCP_API_KEY:-}" ]; then
+    MCP_AUTH_FLAGS=(--api-key "$MINERU3_MCP_API_KEY")
+fi
 
 stop_group() {
     local pidfile="$1" pattern="$2" label="$3"
@@ -153,7 +162,7 @@ stop_group() {
 if [ "$COMPANIONS" = "1" ]; then
     stop_group "$MCP_PIDFILE" "mcp_server.py --transport http" "MinerU MCP server"
     [ -x "$MINERU_BIN" ] && "$MINERU_BIN" server stop >/dev/null 2>&1
-    stop_group "$TASK_PIDFILE" "mineru-api --host 127.0.0.1 --port $TASK_PORT" "MinerU task API"
+    stop_group "$TASK_PIDFILE" "mineru-api --host $TASK_HOST --port $TASK_PORT" "MinerU task API"
 fi
 stop_group "$PIDFILE" "new3.py --port $PORT" "MinerU 4.x API"
 # Stop the API first so it releases its HTTP client, then the engine group.
@@ -218,7 +227,7 @@ if [ ! -x "$MINERU_API_BIN" ]; then
     exit 1
 fi
 setsid nohup "$MINERU_API_BIN" \
-    --host 127.0.0.1 --port "$TASK_PORT" \
+    --host "$TASK_HOST" --port "$TASK_PORT" \
     --tier advanced --concurrency 4 \
     --vlm-server-url "$MINERU_MODEL_VLM_SERVER_URL" \
     >> "$TASK_LOG" 2>&1 &
@@ -236,10 +245,10 @@ done
 if [ "$task_ready" != "1" ]; then
     echo "ERROR: task API did not become healthy on port $TASK_PORT; last log lines:" >&2
     tail -n 30 "$TASK_LOG" >&2 || true
-    stop_group "$TASK_PIDFILE" "mineru-api --host 127.0.0.1 --port $TASK_PORT" "MinerU task API"
+    stop_group "$TASK_PIDFILE" "mineru-api --host $TASK_HOST --port $TASK_PORT" "MinerU task API"
     exit 1
 fi
-echo "MinerU task API started: pid=$task_pid, port=$TASK_PORT, log=$TASK_LOG"
+echo "MinerU task API started: pid=$task_pid, port=$TASK_PORT, host=$TASK_HOST, log=$TASK_LOG"
 
 # --- Doclib document library (UDS) -------------------------------------------
 # The MCP doclib_* tools call this server. Its local parse backend is pointed at
@@ -263,7 +272,9 @@ setsid nohup "$PYTHON" mcp_server.py --transport http \
     --host "$MCP_HOST" --port "$MCP_PORT" \
     --base-url "http://127.0.0.1:${PORT}" \
     --task-url "http://127.0.0.1:${TASK_PORT}" \
-    --output-dir "${MINERU_MCP_OUTPUT_DIR:-/tmp/mineru-mcp}" \
+    --public-url "$MCP_PUBLIC_URL" \
+    "${MCP_AUTH_FLAGS[@]}" \
+    --output-dir "$MINERU_MCP_OUTPUT_DIR" \
     >> "$MCP_LOG" 2>&1 &
 echo $! > "$MCP_PIDFILE"
 mcp_pid=$(cat "$MCP_PIDFILE")
@@ -282,4 +293,4 @@ if [ "$mcp_ready" != "1" ]; then
     stop_group "$MCP_PIDFILE" "mcp_server.py --transport http" "MinerU MCP server"
     exit 1
 fi
-echo "MinerU MCP server started: pid=$mcp_pid, endpoint=http://${MCP_HOST}:${MCP_PORT}/mcp, log=$MCP_LOG"
+echo "MinerU MCP server started: pid=$mcp_pid, endpoint=http://${MCP_HOST}:${MCP_PORT}/mcp, public=$MCP_PUBLIC_URL, data=$MINERU_MCP_OUTPUT_DIR, auth=${MINERU3_MCP_API_KEY:+on}, log=$MCP_LOG"
