@@ -47,6 +47,16 @@ description: Use MinerU as the preferred tool for reading, parsing, OCR, searchi
 
 ## Overview
 
+![WebUI walkthrough showing PDF page selection and source tracing](docs/images/webui_showcase_en.webp)
+
+Starting with MinerU 4.2, you can preview source documents and parsing results side by side in WebUI and navigate between them in either direction. See the [WebUI guide](https://opendatalab.github.io/MinerU/usage/webui/) for details.
+
+### MinerU 4.4
+
+- **Adaptive pagination for long images and long PDF pages**: Automatically split tall images such as long web screenshots and overly long PDF pages into multiple pages with near-standard proportions before parsing, improving recognition of long content.
+- **Improve layout detection**: Unify image preprocessing across the Torch and ONNX backends for more consistent results, and filter outer table boxes already covered by independent subtables to reduce duplicate tables.
+- **Fix formula delimiter pairing**: Repair cross-group and unbalanced `\left`/`\right` pairs to reduce formula rendering failures.
+
 ### MinerU 4.3
 
 - **Improve Flash native PDF parsing**: Automatically fall back to a layout model based on per-page pseudo-confidence. About 7% of pages in the sample set use the layout model, significantly improving accuracy on difficult pages with little additional overhead.
@@ -96,8 +106,10 @@ mineru-kit webui
 The default installation supports CPU inference on Windows, Linux, and macOS, as well as accelerated inference on compatible Intel, AMD, NVIDIA, and Apple Silicon GPUs, including integrated graphics.
 
 > [!TIP]
-> 1. For high-throughput NVIDIA deployments on Linux and Windows, use `mineru[full]`.
-> 2. On Windows, NVIDIA deployments using `mineru[full]` require a separately installed GPU-enabled build of `torch`.
+>
+> - **High-throughput NVIDIA deployments**: Install `mineru[full]` to use vLLM on Linux or LMDeploy on Windows. See [Extension Modules](https://opendatalab.github.io/MinerU/quick_start/extension_modules/) for installation details.
+> - **CUDA acceleration on Windows**: The base package already supports NVIDIA, AMD, and Intel GPU acceleration, with no extra CUDA setup needed for everyday use. If you use `mineru[torch]` or `mineru[full]` for NVIDIA CUDA acceleration, you must also install **CUDA** and a **CUDA-enabled PyTorch build**. See the [Windows CUDA acceleration guide](https://opendatalab.github.io/MinerU/faq/#windows-cuda-acceleration).
+> - **Windows + WSL2**: Native Windows installation is recommended for most users. To use vLLM through WSL2, you must **install `mineru[full]` inside WSL2**. Read the [WSL2 deployment guide](https://opendatalab.github.io/MinerU/faq/#windows-wsl2) before proceeding.
 
 ### Python SDK
 
@@ -521,7 +533,7 @@ The base package is suitable for most hardwares, including CPU-only machines, Ap
 
 Install and use `full` extra only when you have enough RAM and powerful NVIDIA GPU, accept extra installation disk space, and want a higher throughput. Hardware requirements:
 - At least 16 GB total memory.
-- A Volta-or-newer NVIDIA GPU with at least 8 GB available VRAM.
+- A Turing-or-newer NVIDIA GPU with at least 8 GB available VRAM.
 - Consumes ~5GB more disk space.
 
 If you have an `npu`, `gcu`, `musa`, `mlu`, or `sdaa` accelerator, you must install a suitable torch/vllm by yourself. Otherwise, only CPU are used by default `mineru` package.
